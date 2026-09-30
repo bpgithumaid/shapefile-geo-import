@@ -1,0 +1,4 @@
+shapely>=2.0
+pyproj>=3.6
+pyogrio>=0.9
+matplotlib>=3.8
