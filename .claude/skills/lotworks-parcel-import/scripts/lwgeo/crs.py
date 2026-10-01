@@ -2,6 +2,13 @@
 
 pyproj carries the full EPSG registry, so the TS BUILTIN_DEFS table is not needed.
 All math runs in the working CRS (projected, metres); 4326 is emit-only.
+
+Datum rule (DATUM_SHIFT = "none"): every transform converts the PROJECTION exactly and treats
+NAD83, NAD83(CSRS) and WGS84 as the same datum. This reproduces how every lot already on the
+platform was produced (QGIS export in the source CRS -> CARTO -> 4326 with EPSG's zero
+"NAD83 to WGS 84 (1)"), and makes the result independent of how a file labels its datum.
+Left to itself pyproj applies ~1.2 m for NAD83(CSRS)-labelled files and 0 m for NAD83-labelled
+ones, so the same survey would land in two places depending on its label.
 """
 from __future__ import annotations
 
@@ -12,9 +19,13 @@ from functools import lru_cache
 from pyproj import CRS, Transformer
 
 # ESRI-style WKT names that pyproj cannot map to an EPSG code on its own.
+# Alberta 3TM: NAD83 = 3775-3778, NAD83(CSRS) = 3779-3782, for 111/114/117/120 W.
+# (src/crs.ts and src/geo/io.ts label 117 W as 3779, which is really CSRS 111 W.)
 ESRI_NAME_TO_EPSG = {
-    "nad_1983_3tm_111": 3775, "nad_1983_3tm_114": 3776, "nad_1983_3tm_117": 3779,
-    "nad_1983(csrs)_3tm_111": 3775, "nad_1983(csrs)_3tm_114": 3776, "nad_1983(csrs)_3tm_117": 3779,
+    "nad_1983_3tm_111": 3775, "nad_1983_3tm_114": 3776, "nad_1983_3tm_117": 3777, "nad_1983_3tm_120": 3778,
+    "nad_1983(csrs)_3tm_111": 3779, "nad_1983(csrs)_3tm_114": 3780, "nad_1983(csrs)_3tm_117": 3781, "nad_1983(csrs)_3tm_120": 3782,
+    "nad_1983_csrs_3tm_111": 3779, "nad_1983_csrs_3tm_114": 3780, "nad_1983_csrs_3tm_117": 3781, "nad_1983_csrs_3tm_120": 3782,
+    "gcs_north_american_1983_csrs": 4617, "gcs_nad83(csrs)": 4617,
     "nad_1983_utm_zone_10n": 26910, "nad_1983_utm_zone_11n": 26911, "nad_1983_utm_zone_12n": 26912,
     "nad_1983_utm_zone_13n": 26913, "nad_1983_utm_zone_14n": 26914,
     "wgs_1984_utm_zone_10n": 32610, "wgs_1984_utm_zone_11n": 32611, "wgs_1984_utm_zone_12n": 32612,
@@ -22,6 +33,10 @@ ESRI_NAME_TO_EPSG = {
     "wgs_1984_web_mercator_auxiliary_sphere": 3857, "wgs_1984_web_mercator": 3857,
     "gcs_wgs_1984": 4326, "gcs_north_american_1983": 4269,
 }
+# NAD83(CSRS) UTM zones 7N-22N are EPSG 3154-3160 (7-13 differ) / 2955-2962 (11-18): name -> code via pyproj.
+CSRS_UTM = re.compile(r"^nad_1983_csrs(?:98)?_utm_zone_(\d+)n$")
+
+DATUM_SHIFT = "none"  # the only mode implemented; see module docstring
 
 # Regional envelopes (WGS84 [west, south, east, north]) + working CRS. From src/markets.ts.
 MARKETS = [
@@ -36,7 +51,7 @@ MARKETS = [
 ]
 
 # CRSs tried when a layer has no .prj, to guess which one puts it inside a market.
-FALLBACK_CANDIDATES = [3776, 3775, 3779, 26911, 26912, 26913, 26914, 32611, 32612, 32613, 32614, 3857, 4326]
+FALLBACK_CANDIDATES = [3776, 3775, 3777, 26911, 26912, 26913, 26914, 32611, 32612, 32613, 32614, 3857, 4326]
 
 
 def srid_from_prj(wkt: str | None) -> int | None:
@@ -56,6 +71,9 @@ def srid_from_prj(wkt: str | None) -> int | None:
         key = re.sub(r"\s+", "_", m.group(1).strip().lower())
         if key in ESRI_NAME_TO_EPSG:
             return ESRI_NAME_TO_EPSG[key]
+        z = CSRS_UTM.match(key)
+        if z:
+            return _csrs_utm_epsg(int(z.group(1)))
     try:
         code = CRS.from_user_input(wkt).to_epsg(min_confidence=70)
         return int(code) if code else None
@@ -63,9 +81,45 @@ def srid_from_prj(wkt: str | None) -> int | None:
         return None
 
 
+@lru_cache(maxsize=32)
+def _csrs_utm_epsg(zone: int) -> int | None:
+    from pyproj.database import query_crs_info
+    want = f"NAD83(CSRS) / UTM zone {zone}N"
+    hit = next((c for c in query_crs_info(auth_name="EPSG") if c.name == want), None)
+    return int(hit.code) if hit else None
+
+
+class ProjectionOnly:
+    """src -> dst converting the projection exactly; the datum is relabelled, never shifted."""
+
+    def __init__(self, src: int, dst: int):
+        s, d = CRS.from_epsg(src), CRS.from_epsg(dst)
+        # projected -> its own geographic base and back are pure (inverse) projections: no datum op
+        self._inv = Transformer.from_crs(s, s.geodetic_crs, always_xy=True) if s.is_projected else None
+        self._fwd = Transformer.from_crs(d.geodetic_crs, d, always_xy=True) if d.is_projected else None
+        self.description = f"EPSG:{src} -> lon/lat ({s.geodetic_crs.name}) == ({d.geodetic_crs.name}) -> EPSG:{dst}"
+
+    def transform(self, x, y):
+        if self._inv is not None:
+            x, y = self._inv.transform(x, y)
+        if self._fwd is not None:
+            x, y = self._fwd.transform(x, y)
+        return x, y
+
+
 @lru_cache(maxsize=64)
-def transformer(src: int, dst: int) -> Transformer:
-    return Transformer.from_crs(f"EPSG:{src}", f"EPSG:{dst}", always_xy=True)
+def transformer(src: int, dst: int) -> ProjectionOnly:
+    return ProjectionOnly(src, dst)
+
+
+def datum_family(epsg: int) -> str:
+    """'NAD83' (any realization), 'WGS84', or the datum name — for provenance in summary.json."""
+    name = CRS.from_epsg(epsg).geodetic_crs.name
+    if name.startswith("NAD83"):
+        return "NAD83"
+    if name.startswith("WGS 84"):
+        return "WGS84"
+    return name
 
 
 def is_projected_metres(epsg: int) -> bool:
@@ -108,7 +162,7 @@ def suggest_crs(lat: float, lon: float, province: str = "", country: str = "") -
             return 3775
         if lon >= -115.5:
             return 3776
-        return 3779
+        return 3777
     return 26900 + zone
 
 

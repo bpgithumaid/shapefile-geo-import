@@ -26,9 +26,12 @@ MAX_ENTRY_BYTES = 200 * 1024 * 1024
 MAX_TOTAL_BYTES = 500 * 1024 * 1024
 MAX_RATIO = 200
 
-GEOM_EXT = {".zip", ".shp", ".gpkg", ".dxf", ".geojson", ".kml"}
+# Scope: surveyor SHAPEFILES (zip / folder / .shp). GeoPackages are listed but not preferred (in practice
+# they are analyst exports); CAD (DXF/DWG) is out of scope.
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".pdf"}
-CAD_ONLY_EXT = {".dwg", ".bak"}
+UNSUPPORTED_EXT = {".dxf", ".dwg", ".bak", ".kml", ".kmz", ".geojson"}
+SIDECAR_EXT = {".dbf", ".shx", ".prj", ".cpg", ".idx", ".sbn", ".sbx", ".xml", ".qmd", ".qix", ".shp.xml"}
+REV_TOKEN = re.compile(r"[-_ ]?(rev(ised)?\d*|r\d+|v\d+)$", re.I)
 
 
 @dataclass
@@ -40,6 +43,7 @@ class Layer:
     geoms: np.ndarray  # shapely geometries, source CRS
     props: list[dict] = field(default_factory=list)
     fields: list[str] = field(default_factory=list)
+    prj_status: str = "absent"  # recognised | unrecognised (.prj present, no EPSG match) | absent
 
     @property
     def count(self) -> int:
@@ -88,39 +92,115 @@ def _csv_header(p: Path) -> list[str]:
         return []
 
 
-def _looks_like_reference(p: Path, header: list[str]) -> bool:
-    """Prior LotWorks output tables carry a geometry column (the_geom/geom/wkb)."""
-    return p.name.lower().startswith("table_") or any(h in ("the_geom", "geom", "wkb_geometry", "geometry") for h in header)
+def is_reference(p: Path) -> bool:
+    """Earlier LotWorks outputs (the answer key): never an input. table_* files of any type, CSVs with a
+    geometry column, and vector files whose only layers are table_* exports."""
+    if p.name.lower().startswith("table_"):
+        return True
+    ext = p.suffix.lower()
+    if ext == ".csv":
+        return any(h in ("the_geom", "geom", "wkb_geometry", "geometry") for h in _csv_header(p))
+    if ext in (".gpkg", ".shp"):
+        try:
+            names = [str(n).lower() for n, _ in pyogrio.list_layers(p)]
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(names) and all(n.startswith("table_") for n in names)
+    return False
 
 
 def discover(folder: str | Path) -> dict:
-    """Classify files in a ticket folder. Extracted shapefile dirs duplicate their .zip; both listed."""
+    """Classify a ticket folder. A .zip and its extracted folder are the same data (both listed)."""
     root = Path(folder)
-    out = {"geometry": [], "sheets": [], "sitemaps": [], "reference_outputs": [], "cad_only": [], "other": []}
+    out = {"geometry": [], "other_vector": [], "sheets": [], "sitemaps": [], "reference_outputs": [],
+           "unsupported": [], "other": []}
     shp_dirs: set[Path] = set()
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.name.startswith(".") or "__MACOSX" in p.parts:
             continue
         ext = p.suffix.lower()
         rel = str(p.relative_to(root))
-        if ext == ".shp":
+        if is_reference(p):
+            if ext not in SIDECAR_EXT:
+                out["reference_outputs"].append({"path": rel})
+        elif ext == ".shp":
             shp_dirs.add(p.parent)
+        elif ext == ".zip":
+            if _zip_has_shapefile(p):
+                out["geometry"].append({"path": rel, "kind": "shapefile_zip"})
+            else:
+                out["other"].append(rel)
         elif ext == ".csv":
             header = _csv_header(p)
-            bucket = "reference_outputs" if _looks_like_reference(p, header) else "sheets"
-            out[bucket].append({"path": rel, "columns": header[:20]})
-        elif ext == ".gpkg" and p.name.lower().startswith("table_"):
-            out["reference_outputs"].append({"path": rel})
-        elif ext in GEOM_EXT:
-            out["geometry"].append({"path": rel, "kind": ext[1:]})
+            entry = {"path": rel, "columns": header[:20]}
+            if header and all(re.fullmatch(r"[\d.]+", h or "") for h in header):
+                entry["headerless"] = True  # first row is data: mapping_sheet_invalid as-is
+            out["sheets"].append(entry)
+        elif ext in (".xlsx", ".xls"):
+            out["sheets"].append({"path": rel, "unreadable": "spreadsheet: export it to CSV to use it as the sheet"})
+        elif ext == ".gpkg":
+            out["other_vector"].append({"path": rel, "note": "GeoPackage: usually an analyst export; use the surveyor shapefile"})
         elif ext in IMAGE_EXT:
             out["sitemaps"].append({"path": rel, "kind": ext[1:]})
-        elif ext in CAD_ONLY_EXT:
-            out["cad_only"].append(rel)
-        elif ext not in {".dbf", ".shx", ".prj", ".cpg", ".idx", ".sbn", ".sbx", ".xml", ".qmd", ".qix"}:
+        elif ext in UNSUPPORTED_EXT:
+            out["unsupported"].append(rel)
+        elif ext not in SIDECAR_EXT:
             out["other"].append(rel)
     for d in sorted(shp_dirs):
         out["geometry"].append({"path": str(d.relative_to(root)) or ".", "kind": "shapefile_dir"})
+    copies = _crs_copies([g["path"] for g in out["geometry"]])
+    if copies:
+        out["copies"] = copies
+    revs = _revisions([g["path"] for g in out["geometry"]])
+    if revs:
+        out["revisions"] = revs
+    if not out["geometry"]:
+        out["note"] = ("no surveyor shapefile in this folder" + (" (only unsupported CAD files)" if out["unsupported"] else "")
+                       + ": nothing to process unless the user supplies one")
+    return out
+
+
+def _zip_has_shapefile(p: Path) -> bool:
+    try:
+        return any(n.lower().endswith(".shp") and not Path(n).name.lower().startswith("table_") for n in zipfile.ZipFile(p).namelist())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _revisions(paths: list[str]) -> list[dict]:
+    """Same drawing delivered as original + revision ('..._28' and '..._28-rev'): the revision is newer."""
+    stem = lambda q: (Path(q).stem if Path(q).suffix else Path(q).name)
+    out = []
+    for q in paths:
+        st = stem(q)
+        if REV_TOKEN.search(st):
+            base = REV_TOKEN.sub("", st)
+            originals = [o for o in paths if stem(o) == base]
+            if originals:
+                out.append({"revision": q, "original": originals[0], "prefer": q})
+    return out
+
+
+_CRS_TOKEN = re.compile(r"(utm\s*_?(\d{1,2}\s*n)?|wgs\s*_?(84)?|nad\s*_?83)", re.I)  # "UTM14N", not "UTM_25" (drawing no.)
+
+
+def _crs_copies(paths: list[str]) -> list[dict]:
+    """Same drawing delivered twice, named by CRS (UTM_25_0446 / WGS_25_0446): use the UTM (surveyor's
+    native) copy; the WGS84 export carries a ~1.16 m datum shift. Crosscheck the WGS copy."""
+    def key(p):
+        stem = Path(p).stem if Path(p).suffix else Path(p).name
+        return re.sub(r"[^a-z0-9]", "", _CRS_TOKEN.sub("", stem.lower()))
+    groups: dict[str, list[str]] = {}
+    for p in paths:
+        if _CRS_TOKEN.search(Path(p).name):
+            groups.setdefault(key(p), []).append(p)
+    out = []
+    for k, ps in groups.items():
+        wgs = [p for p in ps if re.search(r"wgs", Path(p).name, re.I)]
+        other = [p for p in ps if p not in wgs]
+        if k and wgs and other:
+            out.append({"prefer": other[0], "crosscheck": wgs[0], "all": ps,
+                        "note": "use the UTM copy (user decision); the WGS export is ~1.16 m off (datum-shifted)"})
     return out
 
 
@@ -166,7 +246,7 @@ def _read_one(path: Path, layer: str | None, srid_override: int | None) -> Layer
                 row[n] = s
         props.append(row)
 
-    srid = srid_override
+    srid, prj_status = srid_override, "absent"
     if srid is None and path.suffix.lower() == ".shp":
         prj = path.with_suffix(".prj")
         if not prj.exists():  # shared .prj: a lone .prj beside the .shp (one CRS file for the set)
@@ -174,18 +254,26 @@ def _read_one(path: Path, layer: str | None, srid_override: int | None) -> Layer
             prj = lone[0] if len(lone) == 1 else prj
         if prj.exists():
             srid = srid_from_prj(prj.read_text(errors="replace"))
+            prj_status = "recognised" if srid else "unrecognised"
     elif srid is None and meta.get("crs"):
         srid = srid_from_prj(str(meta["crs"]))
+        prj_status = "recognised" if srid else "unrecognised"
 
     name = layer or path.stem
-    return Layer(name=name, source=str(path), geometry_type=_kind(geoms), srid=srid, geoms=geoms, props=props, fields=names)
+    return Layer(name=name, source=str(path), geometry_type=_kind(geoms), srid=srid, geoms=geoms, props=props,
+                 fields=names, prj_status=prj_status)
 
 
 def read_layers(path: str | Path) -> list[Layer]:
-    """Read every vector layer from a .zip / directory / .shp / .gpkg / .dxf."""
+    """Read every layer of a shapefile .zip / folder / .shp (or an explicitly named .gpkg).
+
+    Walking a folder reads surveyor shapefiles only: reference outputs (table_*, earlier exports) and
+    GeoPackages sitting in the folder are never picked up implicitly."""
     p = Path(path)
     if p.is_dir():
-        files = sorted(x for x in p.rglob("*") if x.suffix.lower() in (".shp", ".gpkg") and "__MACOSX" not in x.parts)
+        files = sorted(x for x in p.rglob("*.shp") if "__MACOSX" not in x.parts and not is_reference(x))
+        if not files:
+            raise ValueError(f"no surveyor shapefile (.shp) under {p} (reference outputs and GeoPackages are not read from folders)")
     elif p.suffix.lower() == ".zip":
         return read_layers(_extract_zip(p))
     else:
@@ -235,3 +323,21 @@ def parse_sheet(path: str | Path, colmap: dict | None = None) -> dict:
     if not rows and not errors:
         errors.append("mapping sheet is empty")
     return {"rows": rows, "schema_errors": errors}
+
+
+def split_mixed(layers: list[Layer]) -> list[Layer]:
+    """A mixed-geometry layer (DXF 'entities', some GPKGs) -> one layer per geometry kind."""
+    out: list[Layer] = []
+    kind_of = {0: "point", 4: "point", 1: "line", 2: "line", 5: "line", 3: "polygon", 6: "polygon"}
+    for lyr in layers:
+        if lyr.geometry_type != "mixed":
+            out.append(lyr)
+            continue
+        ids = shapely.get_type_id(lyr.geoms)
+        kinds = np.array([kind_of.get(int(t), "other") for t in ids])
+        for k in ("polygon", "line", "point"):
+            m = kinds == k
+            if m.any():
+                out.append(Layer(name=f"{lyr.name}#{k}", source=lyr.source, geometry_type=k, srid=lyr.srid,
+                                 geoms=lyr.geoms[m], props=[p for p, keep in zip(lyr.props, m) if keep], fields=lyr.fields))
+    return out

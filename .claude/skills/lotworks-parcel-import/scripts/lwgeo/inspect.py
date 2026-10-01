@@ -9,11 +9,13 @@ import re
 import shapely
 
 from . import crs as crsmod
+from . import derive as derivemod
 from .io import Layer
 
-LOT_NAME = re.compile(r"^(lot|lot_?(no|num|number|id)|lotnum|lotno|lot_label)$", re.I)
-BLOCK_NAME = re.compile(r"^(block|blk|block_?(no|num|number|id)|blockno)$", re.I)
-PLAN_NAME = re.compile(r"^(plan|plan_?(no|num|number)|reg_?plan)$", re.I)
+# DBF truncates names to 10 chars ("BlockNumbe"), so suffixes match loosely.
+LOT_NAME = re.compile(r"^lot_?(no|num\w*|id|label)?$", re.I)
+BLOCK_NAME = re.compile(r"^(block|blk)_?(no|num\w*|id)?$", re.I)
+PLAN_NAME = re.compile(r"^(reg_?)?plan_?(no|num\w*)?$", re.I)
 PHASE_NAME = re.compile(r"^(phase|stage|phase_?(no|num)|stage_?(no|num))$", re.I)
 ANNOT_NAME = re.compile(r"^(textstring|text|label|txt|refname|annotation|name|layer)$", re.I)
 BLOCK_TEXT = re.compile(r"^\s*(block|blk)\s*[:#]?\s*(\w+)\s*$", re.I)
@@ -33,8 +35,11 @@ def field_profile(layer: Layer, name: str, sample: int = 8) -> dict:
         blocks = sum(1 for v in distinct if BLOCK_TEXT.match(v))
         if ids / len(distinct) > 0.8:
             prof["hint"] = "short_ids"
-        if blocks and ids:
-            prof["hint"] = "annotation_mixed"  # "BLOCK n" text + bare numerics in one field (QCE family)
+        kind = derivemod.classify_field(layer, name)
+        if kind == "composite":
+            prof["hint"] = "composite_lot_block"  # "PLAN x BLOCK 15 LOT 28" in one value
+        elif kind == "mixed" or (blocks and ids):
+            prof["hint"] = "annotation_mixed"  # "BLOCK n" on some features, lot labels on others
             prof["block_texts"] = [v for v in distinct if BLOCK_TEXT.match(v)][:sample]
     return prof
 
@@ -52,7 +57,8 @@ def inspect_layers(layers: list[Layer], working_crs: int | None = None) -> dict:
             "geometry_type": lyr.geometry_type,
             "count": lyr.count,
             "srid": lyr.srid,
-            "srid_source": "prj/metadata" if lyr.srid else "absent",
+            "srid_source": {"recognised": "prj/metadata", "unrecognised": "prj present but not an EPSG code (local / custom CRS)",
+                            "absent": "absent"}[lyr.prj_status] if not lyr.srid or lyr.prj_status != "recognised" else "prj/metadata",
             "bbox": [round(v, 3) for v in bbox],
             "fields": [field_profile(lyr, f) for f in lyr.fields],
         }
@@ -100,8 +106,8 @@ def suggest(layers: list[Layer], infos: list[dict]) -> dict:
             if role and f["non_null"] > 0:
                 mapping.setdefault(role, n)
                 carriers.setdefault(role, []).append(f"{lyr.name} ({lyr.geometry_type})")
-            if f.get("hint") == "annotation_mixed" or (ANNOT_NAME.match(n) and lyr.geometry_type == "point" and f.get("block_texts")):
-                annotation.append({"layer": lyr.name, "field": n, "block_texts": f.get("block_texts", [])})
+            if f.get("hint") in ("annotation_mixed", "composite_lot_block") and not any(a["layer"] == lyr.name for a in annotation):
+                annotation.append({"layer": lyr.name, "field": n, "kind": f["hint"], "derive": f"{lyr.name}:{n}"})
 
     markets = {i.get("market") for i in infos if i.get("market")}
     srids = {i["srid"] for i in infos if i["srid"]}
@@ -111,9 +117,16 @@ def suggest(layers: list[Layer], infos: list[dict]) -> dict:
         res["market"] = m["id"]
         res["working_crs"] = m["working_crs"]
     elif not markets:
-        guesses = [g for i in infos for g in i.get("srid_guesses", [])]
+        guesses, seen = [], set()
+        for g in (g for i in infos for g in i.get("srid_guesses", [])):
+            if g["epsg"] not in seen:  # one entry per CRS, not per layer
+                seen.add(g["epsg"])
+                guesses.append(g)
         if guesses:
             res["srid_guesses"] = guesses
+            if len(guesses) > 1:
+                res["srid_guesses_note"] = ("several CRSs place the data in a market: prefer the one whose market matches the "
+                                            "community (folder name, site map, developer); the result will be flagged for review")
         located = [i["bbox_4326"] for i in infos if i.get("bbox_4326")]
         if located:  # outside every market: jurisdiction-less UTM/3TM suggestion from the location
             b = located[0]
@@ -125,5 +138,5 @@ def suggest(layers: list[Layer], infos: list[dict]) -> dict:
     if srids:
         res["source_srids"] = sorted(srids)
     if annotation:
-        res["annotation_layers"] = annotation
+        res["derive"] = annotation  # pass each "derive" value to `run --derive` (or use --derive auto)
     return res

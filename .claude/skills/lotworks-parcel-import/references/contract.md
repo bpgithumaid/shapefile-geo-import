@@ -87,3 +87,45 @@ With no sheet, the shapefile is the only identity source. Sheet-dependent gates 
 match, key uniqueness on sheet, key-set reconciliation, `sheet_row_no_polygon`) are skipped.
 Every emitted parcel must still carry a non-blank lot, block, and phase; others are dropped as
 `filler_polygon_dropped`.
+
+## Where the Python port deliberately differs from the TS (src/)
+Each change closes a silent-guess path, or fixes a false escalation seen on the corpus:
+- `.prj` parsing: only a top-level AUTHORITY names the CRS (TS took the last one, e.g. 9001 = metre).
+- Point layer with neither the lot nor the block field gets no role (TS defaulted it to block points).
+  Two point layers resolving to the same role escalate (TS: last one silently won).
+- Drawing-side `(lot, block)` uniqueness is enforced (§10 "either side"), over the keys that can
+  be emitted. Features that are exact copies (same attributes, same shape) are dropped with a warning.
+- No-sheet mode also requires identifier-like lot/block (TS emitted roads such as `LANE/108`).
+- Edge adjacency tolerates 5 cm between neighbours' edges (min 0.5 m shared): survey exports have
+  near-collinear shared edges that an exact intersection misses (contract open item, §7a.3).
+- Block connectivity counts DISTINCT block labels per component (a block labelled twice is one
+  block), and checks sheet membership per block over all its components (lanes split blocks).
+- Datum: projection-only transforms; NAD83 / NAD83(CSRS) / WGS84 treated as one datum
+  (`crs.DATUM_SHIFT = "none"`). pyproj's own choice would shift CSRS-labelled files ~1.2 m and
+  NAD83-labelled ones 0 m. This matches CARTO / the TS and every existing lot.
+- Alberta 3TM codes: 117 W is EPSG:3777 (TS labels it 3779, which is NAD83(CSRS) 111 W).
+  CSRS variants are 3779-3782. ESRI CSRS `.prj` names (`GCS_North_American_1983_CSRS`,
+  `NAD_1983_CSRS_UTM_Zone_13N`) are recognised.
+- New warning `copy_disagreement` (not in the docx taxonomy): two CRS copies of one drawing differ.
+- New warning `unlabelled_lot_sized_polygon` (no-sheet mode only): an unlabelled polygon of
+  0.5-2x the median emitted lot area and length:width <= 8 is reported with its parcel_id. Without a
+  sheet nothing else would notice a lot whose label point is missing. Walkway / PUL strips between
+  lot rows also trigger it (2 of 3 hits on the corpus); it is a prompt to look, not a reject.
+- Site map as the lot sheet (`--sheet-kind sitemap`): disagreement with shapefile labels is a reject
+  `sitemap_label_mismatch` (new code) listing both sides per block, instead of filler drops / the
+  connectivity membership escalation. Unlabelled polygons get labels from `--assign` (Claude's match of the
+  plan to the numbered render), checked for completeness, uniqueness and block shape (new warnings
+  `assigned_block_fragmented`, `assigned_lot_order`; new reject `assignment_invalid`).
+- Inputs: surveyor shapefiles only (DXF/DWG out of scope). Folders never yield reference outputs
+  (`table_*`, CSVs with a geometry column, exports whose layers are `table_*`) or GeoPackages as layers.
+- Phase: the value that selects features / sheet rows (`--phase-value`, `--sheet-phase`) may differ
+  from the stamped `--phase`; default is the source value unchanged.
+- `review_required` in the summary: assumed source CRS, assignment-table labels, transcribed sheets.
+- **Blocks from the sheet (user decision 2026-10-01; deviates from §7 "block from the geometry").** When
+  the drawing has lot labels but no block for a lot group (no block carrier at all, or a §7a.3 component
+  with no block point), the block is taken from the sheet / site-map sheet, verified per group: a lot
+  number in exactly one sheet block decides it; shared numbers take the block their group's decided lots
+  agree on; anything else escalates. Warning `block_from_sheet` lists what was filled. Without a sheet,
+  no block is still `no_block_carrier`.
+- **Phase cleaning (user decision):** status words are stripped (`15 - FUTURE` -> `15`) for matching and stamping.
+- **Two CRS copies (user decision):** the UTM copy is the input; the WGS84 copy is the crosscheck.
