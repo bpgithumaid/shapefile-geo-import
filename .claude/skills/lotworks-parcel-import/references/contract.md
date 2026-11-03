@@ -75,7 +75,7 @@ only. Order: source → working → process → 4326 → EWKB. A source CRS that
 | `layer_role_ambiguity` | escalate | front gate |
 | `block_point_component_count` | escalate | heavy |
 | `stamped_cluster_sheet_mismatch` | escalate | heavy |
-| `suspected_ground_coordinate` | escalate | — |
+| `suspected_ground_coordinate` | escalate | front gate (needs `--adjacent`) |
 
 ## Output (§12)
 `lot, block, phase, [plan], geom` where `geom` = hex EWKB, SRID 4326, valid **single-part**
@@ -129,3 +129,9 @@ Each change closes a silent-guess path, or fixes a false escalation seen on the 
   no block is still `no_block_carrier`.
 - **Phase cleaning (user decision):** status words are stripped (`15 - FUTURE` -> `15`) for matching and stamping.
 - **Two CRS copies (user decision):** the UTM copy is the input; the WGS84 copy is the crosscheck.
+- **`suspected_ground_coordinate` (docx code, implemented 2026-10-26 after ticket 18639):** runs only when
+  `--adjacent` platform parcels are given. Every (drawing vertex, neighbour vertex) pair on a ray from the
+  projection origin votes for a scale factor in 0.999-1.001; the peak must give >= 4 shared corners (and
+  > 2x the unscaled count) and move the drawing > 2 m. Then the run escalates with `factor` / `inverse` /
+  `shift_m`. Nothing is corrected automatically. `--ground-scale K` (new option) applies a confirmed
+  CSF and records it in `crs.ground_scale` + `review_required`.

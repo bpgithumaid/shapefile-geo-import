@@ -28,6 +28,7 @@ from shapely.geometry import box
 from . import CONTRACT_VERSION
 from . import crs as crsmod
 from . import derive as derivemod
+from . import ground as groundmod
 from . import roles as R
 from .io import Layer, parse_sheet, read_layers, split_mixed
 from shapely import STRtree
@@ -88,6 +89,8 @@ class Options:
     crosscheck: str | None = None  # second copy of the same drawing (e.g. the UTM copy of a WGS84 file)
     sheet_kind: str = "developer"  # "sitemap": sheet was read off the site map -> disagreement is a two-sided reject
     assign: str | None = None  # parcel_id,lot,block CSV (labels for unlabelled polygons, matched against the site map)
+    adjacent: list[str] = field(default_factory=list)  # platform parcels of neighbouring phases (ground-vs-grid check)
+    ground_scale: float | None = None  # --ground-scale: CSF (or 1/CSF) to bring ground coordinates to grid
 
 
 class Stop(Exception):
@@ -165,7 +168,7 @@ def front_gate(layers, sheet, schema_errors, o: Options, mapping, working, envel
         if "parcel_polygon" not in by_role and "parcel_lines" not in by_role:
             reject(zone, "missing_identifier_carrier", "--assign needs a parcel polygon or line layer")
         carrier, branch = "assigned", 2
-        return _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone)
+        return _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone, o)
     carrier = R.carrier(by_role, mapping)
     if carrier == "none":
         reject(zone, "missing_identifier_carrier", "neither Carrier A nor a lot-points layer present",
@@ -175,7 +178,7 @@ def front_gate(layers, sheet, schema_errors, o: Options, mapping, working, envel
         branch = 4  # no block in the drawing: taken from the sheet / site map, verified per lot group
     if branch == 1:
         reject(zone, "no_block_carrier", "no block carrier anywhere; block is non-recoverable from lot alone")
-    plan = _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone)
+    plan = _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone, o)
 
     # drawing-side key uniqueness + attribute key-set reconciliation (branch 2 only: attribute-resolvable)
     if branch == 2:
@@ -199,7 +202,7 @@ def front_gate(layers, sheet, schema_errors, o: Options, mapping, working, envel
     return plan
 
 
-def _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone) -> dict:
+def _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone, o: Options) -> dict:
     for l in layers:
         if l.srid is not None and l.srid != working:
             warnings.append(F("warning", zone, "crs_disagreement_in_envelope",
@@ -209,9 +212,18 @@ def _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warning
     if not box(*envelope).intersects(box(*raw)):
         reject(zone, "coarse_envelope_failure", "raw bounding box falls outside the community envelope",
                bbox_working=[round(v, 1) for v in raw], envelope=[round(v, 1) for v in envelope])
+    gc = groundmod.check(layers, o.adjacent, working) if o.adjacent else None
+    if gc and gc["suspected"]:
+        dx, dy = gc["shift_m"]
+        raise Stop("escalated", F("escalate", zone, "suspected_ground_coordinate",
+                                  f"coordinates look like GROUND, not grid: scaled by {gc['factor']} about the projection origin the drawing "
+                                  f"meets the adjacent phase at {gc['shared_corners_at_factor']} shared corners "
+                                  f"({gc['shared_corners_unscaled']} as submitted); as submitted every lot sits ~{abs(dy):.0f} m "
+                                  f"{'north' if dy < 0 else 'south'} of where it belongs. Ask the surveyor for a grid export, or confirm "
+                                  f"the combined scale factor and rerun with --ground-scale", **gc))
 
     return {"roles": res["resolved"], "by_role": by_role, "carrier": carrier, "block_branch": branch,
-            "input_state": R.input_state(by_role)}
+            "input_state": R.input_state(by_role), "ground_check": gc}
 
 
 def _reject_sitemap_mismatch(zone, drawing: set, sitemap: set, unusable: list | None = None):
@@ -693,6 +705,9 @@ def run(o: Options) -> dict:
         mapping["lot"] = mapping["lot"] or "_lot"
         mapping["block"] = mapping["block"] or "_block"
     working, envelope, env_src = resolve_crs_envelope(layers, o)
+    scaled = None
+    if o.ground_scale is not None:
+        layers, scaled = groundmod.apply_scale(layers, o.ground_scale, working)
 
     sheet, schema_errors = [], []
     if o.sheet is not None:
@@ -761,6 +776,10 @@ def run(o: Options) -> dict:
     if renamed:
         summary["phase_cleaned"] = {"from": renamed, "stamped": o.phase}
     summary["crs"] = _provenance(layers, declared, working, o)
+    if scaled:
+        summary["crs"]["ground_scale"] = scaled
+    if plan and plan["ground_check"]:
+        summary["crs"]["ground_check"] = plan["ground_check"]
     summary["review_required"] = _review_reasons(summary, emitted)
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
     return summary
@@ -786,6 +805,12 @@ def _review_reasons(summary: dict, emitted: list) -> list[str]:
         if s["source"] != "prj/metadata":
             why.append(f"source CRS of {s['layer']} was {s['source']} (EPSG:{s['epsg']}): a wrong CRS or the wrong stage can be "
                        "hundreds of metres off without failing any check; confirm on satellite imagery")
+    if summary["crs"].get("ground_scale"):
+        why.append(f"coordinates were scaled ground -> grid by --ground-scale (csf {summary['crs']['ground_scale']['csf']}): "
+                   "confirm the factor with the surveyor and check the lots meet the adjacent phase")
+    gc = summary["crs"].get("ground_check")
+    if gc and "factor" not in gc:
+        why.append(f"ground-vs-grid check was inconclusive ({gc.get('note')}): confirm on imagery that the lots meet the adjacent phase")
     if summary.get("labels_from"):
         why.append("labels come from an assignment table matched to the site map by Claude")
     src = (summary.get("sheet_source") or {}).get("source", "")

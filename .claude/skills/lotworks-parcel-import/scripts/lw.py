@@ -77,6 +77,8 @@ def cmd_run(a):
     o.crosscheck = a.crosscheck
     o.sheet_kind = a.sheet_kind
     o.assign = a.assign
+    o.adjacent = a.adjacent or []
+    o.ground_scale = a.ground_scale
     summary = run(o)
     if a.crosscheck:
         from lwgeo.pipeline import crosscheck
@@ -196,6 +198,12 @@ def main():
     p.add_argument("--include-plan", action="store_true", help="output_includes_plan (§12)")
     p.add_argument("--crosscheck", help="second copy of the same drawing in another CRS (e.g. the UTM copy); warns if they differ > 0.5 m")
     p.add_argument("--compare", help="reference output (table_*.csv / .gpkg) to check the result against")
+    p.add_argument("--adjacent", action="append",
+                   help="platform parcels of a neighbouring phase (table_*.csv / .gpkg, repeatable): escalates "
+                        "suspected_ground_coordinate when the drawing only meets them after a ground->grid scale")
+    p.add_argument("--ground-scale", type=float, metavar="K",
+                   help="bring ground coordinates to grid: grid = file x K about the projection origin "
+                        "(K < 1 is the CSF; K > 1 is read as 1/CSF). Only on the surveyor's confirmed factor")
     p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_run)
 

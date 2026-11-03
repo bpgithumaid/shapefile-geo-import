@@ -119,7 +119,23 @@ Optional: `--layer NAME` (repeatable; pick one stage out of a multi-stage ZIP), 
 `--phase-value V`, `--assume-source-crs EPSG`, `--working-crs`, `--market ID`,
 `--envelope-circle LAT,LON,KM` (outside the 8 markets), `--envelope minx,miny,maxx,maxy`,
 `--snap-tolerance M` (default 0.05; only used when lines do not polygonize), `--include-plan`,
-`--crosscheck <other copy>`. Re-running into the same `--out` moves the earlier attempt to `_previous/`.
+`--crosscheck <other copy>`, `--adjacent <platform export>`, `--ground-scale K`. Re-running into the same
+`--out` moves the earlier attempt to `_previous/`.
+
+**`--adjacent <table_*.csv | .gpkg>` (repeatable): pass it whenever the community already has a phase on
+the platform** (e.g. `GIS_15869_keyranch_ph2.csv`: hex EWKB `the_geom`, any lot/block columns). A surveyor
+who exports GROUND coordinates under a grid `.prj` (EPSG:3776 etc.) produces lots that are the right
+shape (0.03% too big) but sit northing × (1/CSF − 1) too far north (~1.6 km in Calgary), and nothing
+else catches that. The check finds the scale about the projection origin that makes the drawing's corners land on
+the neighbour's corners. A factor other than 1 (more than 2 m of shift) escalates
+`suspected_ground_coordinate`. `summary.json` `crs.ground_check` records the factor and the shared
+corners either way. Without a neighbour, the check cannot run: look at the lots on imagery.
+
+**`--ground-scale K`** applies ground → grid (`grid = file × K` about (0, 0) of the layer's CRS, every
+layer) and records it in `summary.json` `crs.ground_scale`. Use it only with the factor the surveyor
+confirms, never with the estimate alone. Prefer asking for a grid export. Pass the factor in the form the surveyor
+states it: `K < 1` is the CSF and `K > 1` is read as 1/CSF, and these are not interchangeable after rounding
+(1/1.000276 = 0.99972408 ≠ 0.999724, 0.43 m apart at Calgary northings). Never hand-scale a file.
 
 stdout is a short summary: `status` (`succeeded` | `rejected` | `escalated`), `parcels_emitted`,
 `plan` (roles, carrier A/B, block branch 2/3, input state), `blocking` findings, `dropped` counts,
@@ -171,6 +187,7 @@ Report the finding code and message; do not work around a reject by editing inpu
 | `block_from_sheet` (warning) | lots are labelled but a lot group had no block: the block was taken from the sheet / site map where it is unambiguous | report it; the normal sheet checks still apply |
 | `unlabelled_lot_sized_polygon` (warning) | a lot-sized polygon has no lot label: a lot whose label point is missing, or a walkway / PUL strip | look at it in the render (orange) or the site map; never invent a label |
 | `sitemap_label_mismatch` | shapefile and site map disagree (both sides listed per block; `shapefile_non_identifier_labels` = a lot-sized polygon labelled e.g. `0/9`) | report both; ask the client |
+| `suspected_ground_coordinate` | surveyor exported ground coordinates under a grid `.prj`: the drawing meets the `--adjacent` phase only after scaling by `factor` (~0.9997) about the projection origin; `shift_m` is how far off it lands as submitted (~1.6 km north in Calgary) | escalate: ask the surveyor for a grid export (or their CSF). Rerun with the grid file, or with `--ground-scale <their CSF>`. Never hand-scale, never pass the estimate as the factor |
 | `coarse_envelope_failure` | wrong CRS (often a no-`.prj` layer really in 4326) | check `inspect` `srid_guesses`, use `--assume-source-crs` |
 | `lines_not_polygonizable` / lots merged in one face | line work does not close | ask for closed lot polygons; do not raise the snap tolerance to force it |
 
