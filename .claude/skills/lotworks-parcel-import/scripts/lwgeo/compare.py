@@ -39,7 +39,7 @@ def _load_reference(path: Path) -> list[tuple[str, str, shapely.Geometry]]:
     for lyr in read_layers(path):
         lf = next((f for f in lyr.fields if LOT_NAME.match(f)), None)
         bf = next((f for f in lyr.fields if BLOCK_NAME.match(f)), None)
-        g = reproject(lyr.geoms, lyr.srid or 4326, 4326)
+        g = reproject(lyr.geoms, lyr.srid or 4326, 4326, legacy=True)  # earlier outputs: old convention
         rows += [(p.get(lf, ""), p.get(bf, ""), gg) for p, gg in zip(lyr.props, g) if lf and p.get(lf)]
     return rows
 
@@ -57,19 +57,32 @@ def compare(parcels_geojson: str | Path, reference: str | Path, working: int) ->
     for lot, blk, g in ref:
         k = (_norm(lot), _norm(blk))
         r_by[k] = shapely.union(r_by[k], g) if k in r_by else g
+    # Earlier outputs hold each lot as delivered (old convention: no datum shift). Our NAD83-sourced output is
+    # shifted, so it is read back with the shift undone; a WGS84-sourced output was never shifted, so it is read
+    # as-is. Both sides then sit in delivered coordinates.
+    summ = Path(parcels_geojson).with_name("summary.json")
+    srcs = json.loads(summ.read_text()).get("crs", {}).get("sources", []) if summ.exists() else []
+    ours_legacy = bool(srcs) and all(s_.get("datum") == "WGS84" for s_ in srcs)
     common = sorted(set(o_by) & set(r_by))
-    ious = []
-    low = []
-    for k in common:
-        a = reproject(np.array([o_by[k]], dtype=object), 4326, working)[0]
-        b = reproject(np.array([shapely.force_2d(r_by[k])], dtype=object), 4326, working)[0]
-        b = shapely.make_valid(b)
-        inter = shapely.area(shapely.intersection(a, b))
-        uni = shapely.area(shapely.union(a, b))
-        iou = inter / uni if uni else 0.0
-        ious.append(iou)
-        if iou < 0.95:
-            low.append({"lot": k[0], "block": k[1], "iou": round(iou, 3)})
+
+    def score(ref_legacy: bool):
+        ious, low = [], []
+        for k in common:
+            a = reproject(np.array([o_by[k]], dtype=object), 4326, working, legacy=ours_legacy)[0]
+            b = reproject(np.array([shapely.force_2d(r_by[k])], dtype=object), 4326, working, legacy=ref_legacy)[0]
+            b = shapely.make_valid(b)
+            uni = shapely.area(shapely.union(a, b))
+            iou = shapely.area(shapely.intersection(a, b)) / uni if uni else 0.0
+            ious.append(iou)
+            if iou < 0.95:
+                low.append({"lot": k[0], "block": k[1], "iou": round(iou, 3)})
+        return ious, low
+
+    # An earlier output holds NAD83 values under a 4326 label (old convention) unless it was imported from a
+    # surveyor's datum-shifted WGS84 copy (Qualico), which holds true WGS84. Score both, keep the better.
+    tried = {conv: score(conv == "old_no_shift") for conv in ("old_no_shift", "true_wgs84")}
+    convention = max(tried, key=lambda c: (float(np.median(tried[c][0])) if tried[c][0] else 0.0))
+    ious, low = tried[convention]
     only_ours = sorted(set(o_by) - set(r_by))
     only_ref = sorted(set(r_by) - set(o_by))
     arr = np.array(ious) if ious else np.array([0.0])
@@ -80,4 +93,5 @@ def compare(parcels_geojson: str | Path, reference: str | Path, working: int) ->
         "iou_min": round(float(arr.min()), 4), "iou_median": round(float(np.median(arr)), 4),
         "iou_below_0.95": low[:30],
         "verdict": "match" if common and not only_ours and not only_ref and not low else "differs",
+        "reference_convention": convention,
     }

@@ -59,7 +59,8 @@ def check(layers: list[Layer], adjacent: list[str], working: int) -> dict:
         return res
     v = _vertices([reproject(l.geoms, l.srid or working, src) for l in carriers])
     ref = [g for p in adjacent for *_, g in _load_reference(Path(p))]
-    r = _vertices([reproject(np.array([shapely.force_2d(g) for g in ref], dtype=object), 4326, src)]) if ref else np.empty((0, 2))
+    # platform parcels are stored in the old convention (NAD83 values labelled 4326): read them without the shift
+    r = _vertices([reproject(np.array([shapely.force_2d(g) for g in ref], dtype=object), 4326, src, legacy=True)]) if ref else np.empty((0, 2))
     lo, hi = v.min(0) * S_RANGE[0], v.max(0) * S_RANGE[1]  # (v > 0 in every market's projected CRS)
     r = r[np.all((r >= np.minimum(lo, hi) - 1) & (r <= np.maximum(lo, hi) + 1), axis=1)]
     res.update(drawing_vertices=len(v), adjacent_vertices=len(r), shared_corners_unscaled=_shared(v, r))

@@ -31,7 +31,22 @@ MAX_RATIO = 200
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".pdf"}
 UNSUPPORTED_EXT = {".dxf", ".dwg", ".bak", ".kml", ".kmz", ".geojson"}
 SIDECAR_EXT = {".dbf", ".shx", ".prj", ".cpg", ".idx", ".sbn", ".sbx", ".xml", ".qmd", ".qix", ".shp.xml"}
-REV_TOKEN = re.compile(r"[-_ ]?(rev(ised)?\d*|r\d+|v\d+)$", re.I)
+# Folders holding earlier processing results (this skill's runs, an analyst's exports): never inputs.
+RESULT_DIR = re.compile(r"^(outputs?|out|out[_-].*|results?|_?previous|_?superseded|crosscheck|sitemap.*|renders?)$", re.I)
+RUN_MARKERS = ("summary.json", "sitemap_labels.json", "all_parcels.geojson")
+
+
+def in_results_dir(p: Path, root: Path) -> bool:
+    """True when p lies under a folder (below root) that holds earlier results, by name or by a run's marker files."""
+    for d in list(p.relative_to(root).parents)[:-1]:
+        full = root / d
+        if RESULT_DIR.match(full.name) or any((full / m).exists() for m in RUN_MARKERS):
+            return True
+    return False
+
+
+# trailing revision words, possibly several: "-rev", "-GRID (UPDATED)", "_v2", "_final"
+REV_TOKEN = re.compile(r"(?:[-_ ]*\(?(?:rev(?:ised)?\d*|r\d+|v\d+|updated|final|grid)\)?)+$", re.I)
 
 
 @dataclass
@@ -87,6 +102,8 @@ def _csv_header(p: Path) -> list[str]:
     try:
         with p.open(newline="", encoding="utf-8-sig", errors="replace") as fh:
             line = fh.readline(200_000)
+            while line.startswith("#"):  # comment lines (e.g. an assignment table's fingerprint)
+                line = fh.readline(200_000)
         return [h.strip().lower() for h in next(csv.reader([line]))]
     except Exception:
         return []
@@ -115,8 +132,12 @@ def discover(folder: str | Path) -> dict:
     out = {"geometry": [], "other_vector": [], "sheets": [], "sitemaps": [], "reference_outputs": [],
            "unsupported": [], "other": []}
     shp_dirs: set[Path] = set()
+    skipped: set[str] = set()
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.name.startswith(".") or "__MACOSX" in p.parts:
+            continue
+        if in_results_dir(p, root):
+            skipped.add(str(p.relative_to(root).parts[0]))
             continue
         ext = p.suffix.lower()
         rel = str(p.relative_to(root))
@@ -133,6 +154,9 @@ def discover(folder: str | Path) -> dict:
         elif ext == ".csv":
             header = _csv_header(p)
             entry = {"path": rel, "columns": header[:20]}
+            if "parcel_id" in header:  # an assignment table from an earlier run, not a developer sheet
+                out["other"].append(rel)
+                continue
             if header and all(re.fullmatch(r"[\d.]+", h or "") for h in header):
                 entry["headerless"] = True  # first row is data: mapping_sheet_invalid as-is
             out["sheets"].append(entry)
@@ -148,6 +172,8 @@ def discover(folder: str | Path) -> dict:
             out["other"].append(rel)
     for d in sorted(shp_dirs):
         out["geometry"].append({"path": str(d.relative_to(root)) or ".", "kind": "shapefile_dir"})
+    if skipped:
+        out["earlier_results_skipped"] = sorted(skipped)  # folders of earlier runs / exports: not inputs, not read
     copies = _crs_copies([g["path"] for g in out["geometry"]])
     if copies:
         out["copies"] = copies
@@ -168,16 +194,23 @@ def _zip_has_shapefile(p: Path) -> bool:
 
 
 def _revisions(paths: list[str]) -> list[dict]:
-    """Same drawing delivered as original + revision ('..._28' and '..._28-rev'): the revision is newer."""
+    """Same drawing delivered as original + revision ('..._28' / '..._28-rev', 'X' / 'X-GRID (UPDATED)'):
+    the revision is newer. A revision named GRID means the original was likely in ground coordinates."""
     stem = lambda q: (Path(q).stem if Path(q).suffix else Path(q).name)
-    out = []
+    out, seen = [], set()
     for q in paths:
         st = stem(q)
-        if REV_TOKEN.search(st):
-            base = REV_TOKEN.sub("", st)
-            originals = [o for o in paths if stem(o) == base]
-            if originals:
-                out.append({"revision": q, "original": originals[0], "prefer": q})
+        base = REV_TOKEN.sub("", st)
+        if base == st or not base:
+            continue
+        originals = [o for o in paths if stem(o) == base]
+        if originals and (q, originals[0]) not in seen:
+            seen.add((q, originals[0]))
+            entry = {"revision": q, "original": originals[0], "prefer": q}
+            if re.search(r"grid", st, re.I):
+                entry["note"] = ("the revision is named GRID: the original is probably in GROUND coordinates "
+                                 "(lots ~1-2 km off). Use the revision; do not process the original")
+            out.append(entry)
     return out
 
 
@@ -200,7 +233,7 @@ def _crs_copies(paths: list[str]) -> list[dict]:
         other = [p for p in ps if p not in wgs]
         if k and wgs and other:
             out.append({"prefer": other[0], "crosscheck": wgs[0], "all": ps,
-                        "note": "use the UTM copy (user decision); the WGS export is ~1.16 m off (datum-shifted)"})
+                        "note": "use the UTM copy; with the default datum rule the two copies agree to ~1 mm"})
     return out
 
 
@@ -271,7 +304,8 @@ def read_layers(path: str | Path) -> list[Layer]:
     GeoPackages sitting in the folder are never picked up implicitly."""
     p = Path(path)
     if p.is_dir():
-        files = sorted(x for x in p.rglob("*.shp") if "__MACOSX" not in x.parts and not is_reference(x))
+        files = sorted(x for x in p.rglob("*.shp")
+                       if "__MACOSX" not in x.parts and not is_reference(x) and not in_results_dir(x, p))
         if not files:
             raise ValueError(f"no surveyor shapefile (.shp) under {p} (reference outputs and GeoPackages are not read from folders)")
     elif p.suffix.lower() == ".zip":

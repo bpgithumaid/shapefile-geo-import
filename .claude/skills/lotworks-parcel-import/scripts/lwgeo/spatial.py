@@ -16,10 +16,11 @@ from .crs import transformer
 MIN_PART_AREA = 0.01
 
 
-def reproject(geoms: np.ndarray, src: int, dst: int) -> np.ndarray:
+def reproject(geoms: np.ndarray, src: int, dst: int, legacy: bool = False) -> np.ndarray:
+    """legacy=True: 4326 data in the old platform convention (NAD83 values, no datum shift)."""
     if src == dst:
         return geoms
-    tr = transformer(src, dst)
+    tr = transformer(src, dst, legacy)
 
     def fn(xy: np.ndarray) -> np.ndarray:
         x, y = tr.transform(xy[:, 0], xy[:, 1])

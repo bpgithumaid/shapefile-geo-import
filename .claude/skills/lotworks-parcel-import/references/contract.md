@@ -100,9 +100,13 @@ Each change closes a silent-guess path, or fixes a false escalation seen on the 
   near-collinear shared edges that an exact intersection misses (contract open item, §7a.3).
 - Block connectivity counts DISTINCT block labels per component (a block labelled twice is one
   block), and checks sheet membership per block over all its components (lanes split blocks).
-- Datum: projection-only transforms; NAD83 / NAD83(CSRS) / WGS84 treated as one datum
-  (`crs.DATUM_SHIFT = "none"`). pyproj's own choice would shift CSRS-labelled files ~1.2 m and
-  NAD83-labelled ones 0 m. This matches CARTO / the TS and every existing lot.
+- **Datum (user decision 2026-12-07): output is true WGS84.** NAD83-family sources are unprojected,
+  taken as NAD83(CSRS)v7 (no NAD83 -> CSRS grid correction), and transformed NAD83(CSRS)v7 -> ITRF2014 ->
+  WGS 84 (G2139) at coordinate epoch 1997.0 (`crs.DATUM_SHIFT = "csrs1997"`): ~1.2 m in our markets, equal
+  to the static EPSG "NAD83(CSRS) to WGS 84 (2)" and to Qualico's own WGS84 exports (copies agree to ~1 mm).
+  WGS84 sources are not shifted. `--datum-shift none` is the old convention (TS, CARTO, every lot imported
+  before this rule): NAD83 values relabelled as WGS84. Earlier outputs and platform neighbours are always
+  read in the old convention (`legacy=True`), so `--compare` and `--adjacent` stay valid.
 - Alberta 3TM codes: 117 W is EPSG:3777 (TS labels it 3779, which is NAD83(CSRS) 111 W).
   CSRS variants are 3779-3782. ESRI CSRS `.prj` names (`GCS_North_American_1983_CSRS`,
   `NAD_1983_CSRS_UTM_Zone_13N`) are recognised.

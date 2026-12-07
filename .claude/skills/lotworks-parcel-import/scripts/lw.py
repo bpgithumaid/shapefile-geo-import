@@ -60,6 +60,8 @@ def cmd_derive(a):
 
 
 def cmd_run(a):
+    from lwgeo import crs as crsmod
+    crsmod.set_datum_shift(a.datum_shift)
     from lwgeo.pipeline import Options, run
 
     if a.sheet is None and not a.no_sheet:
@@ -103,7 +105,7 @@ def cmd_run(a):
 def cmd_render(a):
     from lwgeo.render import render
     summary = json.loads(Path(a.run_dir, "summary.json").read_text())
-    if not Path(a.run_dir, "all_parcels.geojson").exists():
+    if not (Path(a.run_dir, "all_parcels.geojson").exists() or Path(a.run_dir, "source.geojson").exists()):
         stop = (summary.get("blocking") or [{}])[0]
         emit({"note": "nothing to render: the run stopped before any parcels were built",
               "status": summary.get("status"), "stopped_at": stop.get("code"), "message": stop.get("message")})
@@ -120,7 +122,7 @@ def cmd_sitemap_extract(a):
 def cmd_sitemap_sheet(a):
     from lwgeo.sitemap import build_sheet
     region = [float(v) for v in a.region.split(",")] if a.region else None
-    emit(build_sheet(a.out, a.lot_style, a.phase, a.block_style, region))
+    emit(build_sheet(a.out, a.lot_style, a.phase, a.block_style, region, expect=a.expect))
 
 
 def cmd_assign_template(a):
@@ -196,7 +198,9 @@ def main():
     p.add_argument("--envelope", help="minx,miny,maxx,maxy in the working CRS")
     p.add_argument("--snap-tolerance", type=float, default=0.05, help="metres (line repair, §9a)")
     p.add_argument("--include-plan", action="store_true", help="output_includes_plan (§12)")
-    p.add_argument("--crosscheck", help="second copy of the same drawing in another CRS (e.g. the UTM copy); warns if they differ > 0.5 m")
+    p.add_argument("--crosscheck", help="second copy of the same drawing in another CRS (e.g. the WGS copy); warns if they differ > 0.15 m")
+    p.add_argument("--datum-shift", choices=["csrs1997", "none"], default="csrs1997",
+                   help="csrs1997 (default): NAD83 -> WGS84 via NAD83(CSRS) at epoch 1997.0; none: old platform convention, no shift")
     p.add_argument("--compare", help="reference output (table_*.csv / .gpkg) to check the result against")
     p.add_argument("--adjacent", action="append",
                    help="platform parcels of a neighbouring phase (table_*.csv / .gpkg, repeatable): escalates "
@@ -226,6 +230,7 @@ def main():
     p.add_argument("--block-style", action="append", help="style id(s) holding block numbers; repeatable or comma list (default: 'BLOCK n' / 'BLK. n' text)")
     p.add_argument("--phase", required=True)
     p.add_argument("--region", help="x0,y0,x1,y1 or a polygon x1,y1,x2,y2,x3,y3,... in page points: only this phase's lots")
+    p.add_argument("--expect", type=int, help="number of lots the plan should hold (e.g. the parcel count from inspect): warns on a partial read")
     p.set_defaults(fn=cmd_sitemap_sheet)
 
     p = sub.add_parser("sitemap-crop", help="high-resolution crop of the plan for reading dense labels")

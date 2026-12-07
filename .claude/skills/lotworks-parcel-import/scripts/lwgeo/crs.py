@@ -3,18 +3,24 @@
 pyproj carries the full EPSG registry, so the TS BUILTIN_DEFS table is not needed.
 All math runs in the working CRS (projected, metres); 4326 is emit-only.
 
-Datum rule (DATUM_SHIFT = "none"): every transform converts the PROJECTION exactly and treats
-NAD83, NAD83(CSRS) and WGS84 as the same datum. This reproduces how every lot already on the
-platform was produced (QGIS export in the source CRS -> CARTO -> 4326 with EPSG's zero
-"NAD83 to WGS 84 (1)"), and makes the result independent of how a file labels its datum.
-Left to itself pyproj applies ~1.2 m for NAD83(CSRS)-labelled files and 0 m for NAD83-labelled
-ones, so the same survey would land in two places depending on its label.
+Datum rule (DATUM_SHIFT, default "csrs1997"): a conversion that stays inside one datum family converts
+the projection only. A conversion from the NAD83 family (NAD83, NAD83(CSRS), any version) to WGS84
+undoes the projection, takes the lon/lat as NAD83(CSRS)v7 (no NAD83 -> CSRS grid correction), applies the
+time-dependent NAD83(CSRS)v7 -> ITRF2014 -> WGS 84 (G2139) transformation at coordinate epoch 1997.0,
+and projects again; WGS84 -> NAD83 is the exact inverse. This is ~1.2 m in our markets, the same as the
+static EPSG "NAD83(CSRS) to WGS 84 (2)" and as Qualico's own WGS84 exports.
+
+DATUM_SHIFT = "none" (or legacy=True per call) is the old platform convention: NAD83 values relabelled
+as WGS84 with no shift (QGIS export in the source CRS -> CARTO). Earlier LotWorks outputs and platform
+parcels are stored that way, so they are always read with legacy=True.
 """
 from __future__ import annotations
 
 import math
 import re
 from functools import lru_cache
+
+import numpy as np
 
 from pyproj import CRS, Transformer
 
@@ -36,7 +42,9 @@ ESRI_NAME_TO_EPSG = {
 # NAD83(CSRS) UTM zones 7N-22N are EPSG 3154-3160 (7-13 differ) / 2955-2962 (11-18): name -> code via pyproj.
 CSRS_UTM = re.compile(r"^nad_1983_csrs(?:98)?_utm_zone_(\d+)n$")
 
-DATUM_SHIFT = "none"  # the only mode implemented; see module docstring
+DATUM_SHIFT = "csrs1997"  # "csrs1997" | "none"; see module docstring
+DATUM_EPOCH = 1997.0
+CSRS, WGS84_REALIZED = "EPSG:8255", "EPSG:9755"  # NAD83(CSRS)v7, WGS 84 (G2139)
 
 # Regional envelopes (WGS84 [west, south, east, north]) + working CRS. From src/markets.ts.
 MARKETS = [
@@ -74,11 +82,61 @@ def srid_from_prj(wkt: str | None) -> int | None:
         z = CSRS_UTM.match(key)
         if z:
             return _csrs_utm_epsg(int(z.group(1)))
+        by_name = _epsg_by_name().get(_name_key(m.group(1)))
+        if by_name:
+            return by_name
     try:
         code = CRS.from_user_input(wkt).to_epsg(min_confidence=70)
-        return int(code) if code else None
+        if code:
+            return int(code)
     except Exception:
+        pass
+    return _epsg_from_parameters(wkt)
+
+
+def _name_key(name: str) -> str:
+    """'NAD83 / Alberta 3TM ref merid 114 W', 'NAD83_Alberta_3TM_ref_merid_114_W' and
+    'NAD_1983_CSRS_UTM_Zone_13N' / 'NAD83(CSRS) / UTM zone 13N' compare equal."""
+    n = name.lower().replace("nad_1983", "nad83").replace("nad 1983", "nad83").replace("wgs_1984", "wgs84").replace("wgs 1984", "wgs84")
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+@lru_cache(maxsize=1)
+def _epsg_by_name() -> dict:
+    from pyproj.database import query_crs_info
+    from pyproj.enums import PJType
+    out = {}
+    for c in query_crs_info(auth_name="EPSG", pj_types=[PJType.PROJECTED_CRS, PJType.GEOGRAPHIC_2D_CRS]):
+        if not c.deprecated:
+            out.setdefault(_name_key(c.name), int(c.code))
+    return out
+
+
+def _epsg_from_parameters(wkt: str) -> int | None:
+    """Custom-named Transverse Mercator .prj ('CANA83_3TM114') with standard parameters: Alberta 3TM or UTM."""
+    if "transverse_mercator" not in wkt.lower():
         return None
+    par = {k.lower(): float(v) for k, v in re.findall(r'PARAMETER\s*\[\s*"([^"]+)"\s*,\s*([-0-9.eE]+)', wkt)}
+    k, lon0 = par.get("scale_factor"), par.get("central_meridian")
+    fe, fn = par.get("false_easting", 0.0), par.get("false_northing", 0.0)
+    if k is None or lon0 is None or fn != 0:
+        return None
+    dat = (re.search(r'DATUM\s*\[\s*"([^"]+)"', wkt) or [None, ""])[1].lower()
+    csrs = "csrs" in dat
+    if "wgs" in dat and "1984" in dat:
+        fam = "wgs84"
+    elif "north_american_1983" in dat or "nad83" in dat or "nad_1983" in dat:
+        fam = "nad83"
+    else:
+        return None
+    if abs(k - 0.9999) < 1e-9 and fe == 0 and fam == "nad83" and lon0 in (-111, -114, -117, -120):
+        return {-111: 3775, -114: 3776, -117: 3777, -120: 3778}[int(lon0)] + (4 if csrs else 0)
+    if abs(k - 0.9996) < 1e-9 and fe == 500000 and (lon0 + 3) % 6 == 0:
+        zone = int((lon0 + 183) / 6)
+        if fam == "wgs84":
+            return 32600 + zone
+        return _csrs_utm_epsg(zone) if csrs else 26900 + zone
+    return None
 
 
 @lru_cache(maxsize=32)
@@ -89,27 +147,53 @@ def _csrs_utm_epsg(zone: int) -> int | None:
     return int(hit.code) if hit else None
 
 
-class ProjectionOnly:
-    """src -> dst converting the projection exactly; the datum is relabelled, never shifted."""
+def set_datum_shift(mode: str) -> None:
+    global DATUM_SHIFT
+    if mode not in ("csrs1997", "none"):
+        raise ValueError(f"datum shift must be csrs1997 or none, not {mode!r}")
+    DATUM_SHIFT = mode
 
-    def __init__(self, src: int, dst: int):
+
+class Conversion:
+    """src -> dst: projections converted exactly; NAD83 <-> WGS84 shifted per the datum rule."""
+
+    def __init__(self, src: int, dst: int, mode: str):
         s, d = CRS.from_epsg(src), CRS.from_epsg(dst)
         # projected -> its own geographic base and back are pure (inverse) projections: no datum op
         self._inv = Transformer.from_crs(s, s.geodetic_crs, always_xy=True) if s.is_projected else None
         self._fwd = Transformer.from_crs(d.geodetic_crs, d, always_xy=True) if d.is_projected else None
-        self.description = f"EPSG:{src} -> lon/lat ({s.geodetic_crs.name}) == ({d.geodetic_crs.name}) -> EPSG:{dst}"
+        fs, fd = _family(s), _family(d)
+        self._datum = None
+        if mode == "csrs1997" and {fs, fd} == {"NAD83", "WGS84"}:
+            a, b = (CSRS, WGS84_REALIZED) if fs == "NAD83" else (WGS84_REALIZED, CSRS)
+            self._datum = Transformer.from_crs(a, b, always_xy=True)
+        self.description = (f"EPSG:{src} -> lon/lat -> " + (f"{fs} -> {fd} at epoch {DATUM_EPOCH}" if self._datum else "same datum")
+                            + f" -> EPSG:{dst}")
 
     def transform(self, x, y):
         if self._inv is not None:
             x, y = self._inv.transform(x, y)
+        if self._datum is not None:
+            x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+            x, y, _, _ = self._datum.transform(x, y, np.zeros_like(x), np.full_like(x, DATUM_EPOCH))
         if self._fwd is not None:
             x, y = self._fwd.transform(x, y)
         return x, y
 
 
-@lru_cache(maxsize=64)
-def transformer(src: int, dst: int) -> ProjectionOnly:
-    return ProjectionOnly(src, dst)
+@lru_cache(maxsize=128)
+def _conversion(src: int, dst: int, mode: str) -> Conversion:
+    return Conversion(src, dst, mode)
+
+
+def transformer(src: int, dst: int, legacy: bool = False) -> Conversion:
+    """legacy=True: read/write the old platform convention (NAD83 values labelled WGS84, no shift)."""
+    return _conversion(src, dst, "none" if legacy else DATUM_SHIFT)
+
+
+def _family(c: CRS) -> str:
+    name = c.geodetic_crs.name
+    return "NAD83" if name.startswith("NAD83") else "WGS84" if name.startswith("WGS 84") else name
 
 
 def datum_family(epsg: int) -> str:

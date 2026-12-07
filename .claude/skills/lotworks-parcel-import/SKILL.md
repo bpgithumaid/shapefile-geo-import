@@ -43,9 +43,15 @@ All commands print JSON to stdout: `"$PY" "$SK/scripts/lw.py" <cmd> ...`
   exports whose layers are `table_*`). **Never inputs, never the sheet, never opened to "check" a
   choice.** Use them only via `--compare` after a run, when the user asks for a comparison.
 - `copies` — the same drawing delivered twice, named by CRS (`UTM_25_0446` / `WGS_25_0446`, Qualico
-  Winnipeg). **Use the UTM copy (`prefer`)** and pass the WGS copy as `--crosscheck`; the WGS export is
-  datum-shifted ~1.16 m, so the crosscheck's `copy_disagreement` at that offset is expected — report it.
-- `revisions` — an original and a revised drawing (`..._28` / `..._28-rev`): use the revision and say so.
+  Winnipeg). **Use the UTM copy (`prefer`)** and pass the WGS copy as `--crosscheck`. With the datum rule
+  below the two copies agree to about 1 mm (Qualico's software applies the same transformation), so a
+  `copy_disagreement` now means one of the copies is wrong: report it.
+- `revisions` — an original and a revised drawing (`..._28` / `..._28-rev`, `X` / `X-GRID (UPDATED)`): use
+  the revision and say so. A `note` on a GRID revision means the original is probably in ground coordinates
+  (lots 1-2 km off): never process the original.
+- `earlier_results_skipped` — folders of earlier runs or exports (`output/`, `out_*`, `_previous/`,
+  `_superseded/`, any folder with a run's `summary.json`). Their files are never listed as inputs; do not
+  open them to choose inputs either.
 - `note` — present when there is no surveyor shapefile at all: nothing to process; tell the user what
   the folder does contain.
 
@@ -147,16 +153,20 @@ stdout is a short summary: `status` (`succeeded` | `rejected` | `escalated`), `p
 - `summary.json` `crs` block — each source layer's EPSG code, datum and how it was resolved
   (`.prj`, assumed, or working-CRS fallback), plus the datum rule used. Report it with the result.
 
-**Datum rule (do not work around it).** Projections are converted exactly; NAD83, NAD83(CSRS)
-and WGS84 are treated as the same datum (zero shift). Every lot already on the platform was made
-this way (QGIS export in the source CRS → CARTO → 4326), so new phases line up with old ones, and a
-file labelled NAD83 and one labelled NAD83(CSRS) give identical coordinates. The true
-NAD83 → WGS84 difference today is ~1.2 m; changing that is a platform decision (it needs a
-migration of existing lots), not something to apply per ticket.
+**Datum rule (do not work around it).** Output is true WGS84. A NAD83 source (NAD83 or NAD83(CSRS),
+any version) is unprojected, its lon/lat taken as NAD83(CSRS) (no grid correction), and shifted to
+WGS84 at coordinate epoch 1997.0 (NAD83(CSRS)v7 → ITRF2014 → WGS 84 (G2139)): about 1.2 m
+(Calgary 0.99 m W, 0.75 m N). A file labelled NAD83 and one labelled NAD83(CSRS) give identical
+coordinates. WGS84 / Web Mercator sources are not shifted. `--datum-shift none` reproduces the old
+platform convention (NAD83 values labelled WGS84), which is how every lot imported before this rule is
+stored: **new NAD83-based phases sit ~1.2 m from those older phases until they are migrated**, so say so
+whenever the community already has phases on the platform. `--compare` and `--adjacent` read earlier
+outputs in that old convention automatically.
 
 **`--crosscheck <other copy>`** compares the emitted parcels with the other copy's polygons **by
 shape** (labels and phase fields are ignored, since copies label them differently) and adds a
-`copy_disagreement` warning when the median offset exceeds 0.5 m or lots do not overlap.
+`copy_disagreement` warning when the median offset exceeds 0.15 m (0.5 m with `--datum-shift none`)
+or lots do not overlap.
 
 Mode S uses `--sheet`; mode G uses `--no-sheet`; mode I uses the site-map sheet (step 9). In no-sheet
 mode a parcel is emitted only if lot and block look like identifiers (`12`, `12A`, block `7` / `C`);
@@ -165,12 +175,16 @@ roads, lanes, `53MR`, `PUL` and lot `0` are dropped as fillers.
 ### 7. Review before handing over
 - Always `lw.py render <out_dir>` and look at the PNG: each block has its own colour (legend at the
   right), lots labelled `lot / B block`, block points as red stars, unlabelled lot-sized polygons orange
-  (hatched). Check the labels against the site map if there is one.
+  (hatched), dropped parcels grey and drawn underneath. Check the labels against the site map if there is
+  one. A run that stopped before building parcels renders the source drawing (`source.geojson`) instead,
+  so a reject such as a duplicated label can still be shown.
 - **`review_required`** lists what no check can catch. Pass each reason on to the user. In particular,
   when a source CRS was assumed, the parcels can be hundreds of metres off (a wrong guess, or the wrong
   stage of a whole-neighbourhood drawing) while every check passes: the user must look at them on
   satellite imagery at `center_lonlat` before accepting.
 - Compare with an earlier output (`--compare` / `lw.py compare`) only when the user asks for it.
+  `reference_convention` says how that output was stored: `old_no_shift` (NAD83 values, most) or
+  `true_wgs84` (imported from a surveyor's WGS84 copy, e.g. Qualico).
 - The app's acceptance gate is a human confirming the parcels on satellite imagery (option C):
   say the result still needs that confirm; `parcels.geojson` is the file to show.
 
@@ -204,8 +218,11 @@ satellite imagery, so agreement with the shapefile checks little; say so.
   `overview` / `tiles`) and pick the lot-number style(s) and the block style(s). **`style_families`**
   lists styles that differ only by an enclosing box (a lot number touching its outline): pass the
   whole family. Ignore addresses, dimensions, lot types.
-  `lw.py sitemap-sheet <dir> --lot-style S1,S2 [--block-style S4] --phase P [--region ...]`
-  builds `sitemap_sheet.csv`. `--region` is `x0,y0,x1,y1` or a polygon `x1,y1,x2,y2,...` in page points
+  `lw.py sitemap-sheet <dir> --lot-style S1,S2 [--block-style S4] --phase P [--region ...] --expect N`
+  builds `sitemap_sheet.csv`. Always pass `--expect` with the number of lots the plan should hold (the
+  parcel layer's `count` from `inspect`, or the sheet's row count): a `warning` means part of the plan was
+  not read (lot numbers drawn as shapes, or outside the region); read the rest with `sitemap-crop`, add it
+  to the CSV and say so in `notes`. `--region` is `x0,y0,x1,y1` or a polygon `x1,y1,x2,y2,...` in page points
   (= `sitemap_page.png` pixels): use it to exclude the legend and other phases' lots. Lots are grouped
   into rows; each row takes the nearest block label; each range label is expanded and takes its own
   block; the endpoint numbers printed next to a range are not double-counted.
@@ -232,9 +249,12 @@ take the block the rest of their group resolved to. Otherwise the run escalates 
 
 **c. Polygons with no lot labels** (also with a developer sheet: use it in place of the site-map sheet):
 1. `lw.py run <geometry> [--derive ...] --assign - --sheet <sheet> [--sheet-kind sitemap] --phase P --out <run>`
-   builds and numbers the parcels and carries over any lot (and block) the drawing already has.
+   builds and numbers the parcels and carries over any lot and block the drawing already has (lot
+   attributes or points; blocks from block points across each group of adjacent lots). Labels that are not
+   lot / block numbers (reserves such as `PR G`) are left blank.
 2. `lw.py render <run> --label ids` and `lw.py assign-template <run>` → `<run>/assign.csv`
-   (pre-filled with those labels).
+   (pre-filled with those labels). Re-running into the same `<run>` keeps `assign.csv`; only the run's
+   own outputs move to `_previous/`.
 3. Match the numbered render to the plan block by block, using shapes (corner chamfers, lot widths,
    row lengths) and order, and fill the missing `lot` / `block` values in `assign.csv`. Leave roads /
    PUL / walkways blank.

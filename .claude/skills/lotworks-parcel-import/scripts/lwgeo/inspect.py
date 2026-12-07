@@ -91,7 +91,14 @@ def suggest(layers: list[Layer], infos: list[dict]) -> dict:
     mapping: dict[str, str] = {}
     carriers: dict[str, list[str]] = {}
     annotation: list[dict] = []
+    def labelled(info) -> bool:  # populated lot AND block fields on this layer
+        has = {r for f in info["fields"] if f["non_null"] > 0
+               for r, rx in (("lot", LOT_NAME), ("block", BLOCK_NAME)) if rx.match(f["name"])}
+        return {"lot", "block"} <= has
+    # parcels already labelled on a polygon layer: no --derive anywhere (annotation layers are then redundant)
+    polygons_labelled = any(info["geometry_type"] == "polygon" and labelled(info) for info in infos)
     for lyr, info in zip(layers, infos):
+        skip_derive = polygons_labelled or labelled(info)
         for f in info["fields"]:
             n = f["name"]
             role = None
@@ -106,7 +113,8 @@ def suggest(layers: list[Layer], infos: list[dict]) -> dict:
             if role and f["non_null"] > 0:
                 mapping.setdefault(role, n)
                 carriers.setdefault(role, []).append(f"{lyr.name} ({lyr.geometry_type})")
-            if f.get("hint") in ("annotation_mixed", "composite_lot_block") and not any(a["layer"] == lyr.name for a in annotation):
+            if (not skip_derive and f.get("hint") in ("annotation_mixed", "composite_lot_block")
+                    and not any(a["layer"] == lyr.name for a in annotation)):
                 annotation.append({"layer": lyr.name, "field": n, "kind": f["hint"], "derive": f"{lyr.name}:{n}"})
 
     markets = {i.get("market") for i in infos if i.get("market")}

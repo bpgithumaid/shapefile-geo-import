@@ -22,7 +22,7 @@ from .spatial import reproject  # noqa: E402
 FILL = {"dropped:no_lot": "#ffffff", "dropped:no_lot_lot_sized": "#f4a261"}
 # 12 light, mutually distinct fills (text stays readable on all of them)
 BLOCK_COLORS = ["#a6cee3", "#b2df8a", "#fb9a99", "#fdbf6f", "#cab2d6", "#ffff99", "#8dd3c7", "#bebada",
-                "#80b1d3", "#fccde5", "#d9d9d9", "#ccebc5"]
+                "#80b1d3", "#fccde5", "#e5c494", "#ccebc5"]  # no grey: grey means dropped
 
 
 def block_colors(feats, geoms) -> dict:
@@ -30,7 +30,8 @@ def block_colors(feats, geoms) -> dict:
     (neighbours, or facing across a street) still never share one (greedy graph colouring)."""
     import re
     nat = lambda v: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", v)]
-    blk = [f["properties"].get("block") for f in feats]
+    blk = [f["properties"].get("block") if not str(f["properties"].get("status", "")).startswith("dropped") else None
+           for f in feats]  # dropped parcels (roads, lanes) get no block colour or legend entry
     blocks = sorted({b for b in blk if b}, key=nat)
     if len(blocks) <= len(BLOCK_COLORS):
         return {b: BLOCK_COLORS[i] for i, b in enumerate(blocks)}
@@ -53,7 +54,10 @@ def block_colors(feats, geoms) -> dict:
 def render(run_dir: str | Path, out_png: str | Path, working: int, label: str = "labels",
            bbox: list[float] | None = None, width_in: float = 16, dpi: int = 130) -> dict:
     run_dir = Path(run_dir)
-    feats = json.loads((run_dir / "all_parcels.geojson").read_text())["features"]
+    src = run_dir / ("all_parcels.geojson" if (run_dir / "all_parcels.geojson").exists() else "source.geojson")
+    feats = json.loads(src.read_text())["features"]
+    # dropped first, emitted last: an emitted lot is never hidden under a dropped duplicate
+    feats.sort(key=lambda f: 0 if str(f["properties"].get("status", "")).startswith("dropped") else 1)
     geoms = reproject(np.array([shapely.from_geojson(json.dumps(f["geometry"])) for f in feats], dtype=object), 4326, working)
     pts_file = run_dir / "points.geojson"
     pts = json.loads(pts_file.read_text())["features"] if pts_file.exists() else []
@@ -106,4 +110,5 @@ def render(run_dir: str | Path, out_png: str | Path, working: int, label: str = 
     fig.tight_layout()
     fig.savefig(out_png, dpi=dpi)
     plt.close(fig)
-    return {"png": str(out_png), "parcels": len(feats), "points": len(pts), "label": label}
+    return {"png": str(out_png), "parcels": len(feats), "points": len(pts), "label": label,
+            "drawn_from": src.name}

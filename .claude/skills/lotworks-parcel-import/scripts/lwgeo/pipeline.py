@@ -35,6 +35,8 @@ from shapely import STRtree
 
 from .spatial import Parcel, adjacency_pairs, construct, containment, reproject, to_ewkb_4326
 
+RUN_OUTPUTS = {"summary.json", "findings.json", "parcels.csv", "parcels.geojson", "all_parcels.geojson",
+               "points.geojson", "source.geojson"}
 ADJ_GAP = 0.05  # m — neighbours' edges may be this far apart and still be "shared" (§7a.3 open item)
 ADJ_MIN_SHARED = 0.5  # m — shared edge length below this is a corner touch, not adjacency
 # No-sheet mode: with no sheet to arbitrate, an identifier must look like one. Drops road / lane /
@@ -171,7 +173,10 @@ def front_gate(layers, sheet, schema_errors, o: Options, mapping, working, envel
         return _gate_tail(layers, by_role, res, carrier, branch, working, envelope, warnings, zone, o)
     carrier = R.carrier(by_role, mapping)
     if carrier == "none":
-        reject(zone, "missing_identifier_carrier", "neither Carrier A nor a lot-points layer present",
+        no_shapes = not any(l.geometry_type in ("polygon", "line") for l in layers)
+        reject(zone, "missing_identifier_carrier",
+               "the drawing has label points but no lot polygons or lines to put them on" if no_shapes else
+               "neither Carrier A nor a lot-points layer present",
                lot_field=mapping["lot"], layers=[f"{l.name} ({l.geometry_type})" for l in layers])
     branch = R.block_branch(by_role, carrier, mapping)
     if branch == 1 and use_sheet and sheet:
@@ -395,25 +400,42 @@ def fingerprint(parcels: list[Parcel]) -> str:
 
 
 def _prefill_labels(parcels, parcel_layer, by_role, mapping, working) -> None:
-    """Build-only pass: carry over whatever the drawing already says (polygon attributes, or a lot / block point
-    strictly inside the polygon) so assign-template only needs the missing part filled in."""
+    """Build-only pass: carry over whatever the drawing already says (polygon attributes, a lot point strictly
+    inside the polygon, a block point labelling its group of adjacent lots) so assign-template only needs the
+    missing part filled in. Labels that are not lot / block numbers (reserves such as "PR G") stay blank."""
     lf, bf = R.field_of(parcel_layer, mapping.get("lot")), R.field_of(parcel_layer, mapping.get("block"))
     for p in parcels:
         p.lot = p.props.get(lf) if lf else None
         p.block = p.props.get(bf) if bf else None
-    for role, label, attr in (("lot_points", "lot", "lot"), ("block_points", "block", None)):
-        lyr = by_role.get(role)
-        if lyr is None or role == "block_points":
-            continue
-        vals, blks = R.values(lyr, mapping.get(label)), R.values(lyr, mapping.get("block"))
-        pts = reproject(lyr.geoms, lyr.srid or working, working)
+    lots_layer = by_role.get("lot_points")
+    if lots_layer is not None:
+        vals, blks = R.values(lots_layer, mapping.get("lot")), R.values(lots_layer, mapping.get("block"))
         hits = defaultdict(list)
-        for pi, qi in containment(parcels, pts):
+        for pi, qi in containment(parcels, reproject(lots_layer.geoms, lots_layer.srid or working, working)):
             hits[qi].append(pi)
         for qi, pis in hits.items():
             if len(pis) == 1 and vals[pis[0]] is not None:  # exactly one label inside: unambiguous
                 parcels[qi].lot = vals[pis[0]]
                 parcels[qi].block = parcels[qi].block or blks[pis[0]]
+    for p in parcels:
+        if p.lot and not LOT_ID.match(str(p.lot)):
+            p.lot = None
+        if p.block and not BLOCK_ID.match(str(p.block)):
+            p.block = None
+    blk_layer = by_role.get("block_points")
+    if blk_layer is not None:  # one distinct block label in a group of adjacent lotted parcels -> the whole group
+        lotted = [p for p in parcels if p.lot]
+        labels = R.values(blk_layer, mapping.get("block"))
+        where = {}
+        for pi, qi in containment(lotted, reproject(blk_layer.geoms, blk_layer.srid or working, working)):
+            if labels[pi]:
+                where.setdefault(lotted[qi].pid, set()).add(labels[pi])
+        for group in _components(lotted):
+            found = set().union(*(where.get(p.pid, set()) for p in group))
+            if len(found) == 1:
+                b = next(iter(found))
+                for p in group:
+                    p.block = p.block or b
 
 
 def _apply_assignments(parcels: list[Parcel], path: str, findings: list) -> None:
@@ -723,7 +745,7 @@ def run(o: Options) -> dict:
         if phase_report and phase_report["kept"] == 0:
             reject("front_gate", "phase_missing_or_mismatch",
                    f"no features have {o.phase_field}={o.phase if o.phase_value is None else o.phase_value!r}",
-                   drawing_phases=phase_report["values"], blank_values=phase_report["blank"])
+                   drawing_phases=phase_report["values_in_field"], blank_values=phase_report["blank"])
         layers = drop_exact_duplicates(layers, findings)
         plan = front_gate(layers, sheet, schema_errors, o, mapping, working, envelope, findings)
         heavy(plan, sheet, o, mapping, working, envelope, findings, parcels)
@@ -736,6 +758,8 @@ def run(o: Options) -> dict:
 
     emitted = [p for p in parcels if p.status == "emitted"] if status == "succeeded" else []
     files = _write_outputs(out, parcels, emitted, o, working, findings)
+    if not parcels:
+        files.update(_write_source(out, layers, mapping, working))
     if plan:
         files.update(_write_points(out, plan["by_role"], mapping, working))
     fp = fingerprint(parcels) if parcels else None
@@ -793,8 +817,8 @@ def _archive_previous(out: Path) -> None:
     n = 1 + max([int(d.name) for d in prev.glob("*") if d.name.isdigit()] or [0])
     dest = prev / str(n)
     dest.mkdir(parents=True)
-    for f in out.iterdir():
-        if f.is_file():
+    for f in out.iterdir():  # only this run's own outputs move; files the user wrote (assign.csv, sheets) stay
+        if f.is_file() and (f.name in RUN_OUTPUTS or f.name.startswith("render_")):
             f.rename(dest / f.name)
 
 
@@ -833,8 +857,10 @@ def _provenance(layers: list[Layer], declared: dict, working: int, o: Options) -
         src.append({"layer": l.name, "epsg": epsg, "datum": crsmod.datum_family(epsg),
                     "datum_name": crsmod.CRS.from_epsg(epsg).geodetic_crs.name, "source": how,
                     **({"prj": l.prj_status} if l.prj_status != "recognised" else {})})
-    return {"datum_shift": crsmod.DATUM_SHIFT,
-            "rule": "projection converted exactly; NAD83 / NAD83(CSRS) / WGS84 treated as one datum (matches existing platform data)",
+    rule = ("NAD83 sources: unprojected, taken as NAD83(CSRS)v7 (no grid correction), shifted to WGS 84 (G2139) via ITRF2014 "
+            f"at epoch {crsmod.DATUM_EPOCH}; WGS84 sources unchanged" if crsmod.DATUM_SHIFT == "csrs1997" else
+            "no datum shift: NAD83 values labelled WGS84 (old platform convention)")
+    return {"datum_shift": crsmod.DATUM_SHIFT, "rule": rule,
             "working_crs": working, "sources": src}
 
 
@@ -882,7 +908,10 @@ def crosscheck(primary: dict, o: Options) -> dict:
         res.update(median_offset_m=round(float(np.median(dist)), 3), max_offset_m=round(float(dist.max()), 3),
                    mean_dx_m=round(float(np.mean(dx)), 3), mean_dy_m=round(float(np.mean(dy)), 3),
                    median_iou=round(float(np.median(ious)), 4))
-    res["disagrees"] = bool(unmatched or (ious and np.median(np.hypot(dx, dy)) > 0.5))
+    # with the datum shift both copies are true WGS84 and agree to a few cm; 0.15 m catches a wrong export shift
+    limit = 0.15 if crsmod.DATUM_SHIFT == "csrs1997" else 0.5
+    res["disagrees"] = bool(unmatched or (ious and np.median(np.hypot(dx, dy)) > limit))
+    res["limit_m"] = limit
     return res
 
 
@@ -904,7 +933,7 @@ def filter_phase(layers: list[Layer], label: str, phase: str) -> tuple[list[Laye
             out.append(replace(l, geoms=l.geoms[mask], props=[p for p, m in zip(l.props, mask) if m]))
     if not had:
         raise ValueError(f"--phase-field '{label}' is not a field on any layer")
-    report = {"field": label, "values": sorted(values), "blank": blank, "kept": kept}
+    report = {"field": label, "selected": phase, "values_in_field": sorted(values), "blank": blank, "kept": kept}
     return (out if kept else layers), report  # kept == 0 -> run() rejects phase_missing_or_mismatch
 
 
@@ -962,6 +991,23 @@ def _write_outputs(out: Path, parcels, emitted, o: Options, working, findings) -
         files["parcels_csv"] = str(out / "parcels.csv")
         files["parcels_geojson"] = str(out / "parcels.geojson")
     return files
+
+
+def _write_source(out: Path, layers: list[Layer], mapping: dict, working: int) -> dict:
+    """The drawing's lot shapes as delivered (4326), for render when the run stopped before building parcels."""
+    feats = []
+    for l in layers:
+        if l.geometry_type not in ("polygon", "line"):
+            continue
+        g = reproject(l.geoms, l.srid or working, 4326)
+        lots, blks = R.values(l, mapping.get("lot")), R.values(l, mapping.get("block"))
+        for i, (gg, lot, blk) in enumerate(zip(g, lots, blks)):
+            feats.append({"type": "Feature", "geometry": json.loads(shapely.to_geojson(gg)),
+                          "properties": {"parcel_id": i + 1, "lot": lot, "block": blk, "status": "source", "layer": l.name}})
+    if not feats:
+        return {}
+    (out / "source.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": feats}))
+    return {"source": str(out / "source.geojson")}
 
 
 def _write_points(out: Path, by_role: dict, mapping: dict, working: int) -> dict:

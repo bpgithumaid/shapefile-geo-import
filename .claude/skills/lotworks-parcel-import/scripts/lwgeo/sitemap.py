@@ -69,6 +69,16 @@ def _spans(page) -> list[dict]:
                     continue
                 r = raw * rot
                 out.append({"text": txt, "raw": [raw.x0, raw.y0, raw.x1, raw.y1], "bbox": [r.x0, r.y0, r.x1, r.y1], **base})
+        lines = b.get("lines", [])
+        whole = "".join(s["text"] for l in lines for s in l["spans"])
+        m = re.fullmatch(r"(?:B\s*L\s*O\s*C\s*K|B\s*L\s*K\.?)\s*(\d{1,4}[A-Z]?)", re.sub(r"\s+", "", whole), re.I)
+        if m and len(lines) > 1 and not any(BLOCK_TXT.match(" ".join(s["text"] for s in l["spans"])) for l in lines):
+            raw = pymupdf.Rect(b["bbox"])
+            r = raw * rot
+            sp = lines[0]["spans"][0]
+            out.append({"text": f"BLOCK {m.group(1)}", "raw": [raw.x0, raw.y0, raw.x1, raw.y1], "bbox": [r.x0, r.y0, r.x1, r.y1],
+                        "size": round(sp["size"], 1), "color": f"#{sp['color']:06x}", "dir": [round(v, 2) for v in lines[0]["dir"]],
+                        "font": sp["font"]})
     return out
 
 
@@ -183,7 +193,7 @@ def extract(path: str | Path, out: str | Path, page_no: int = 0, dpi: int = 150)
 
 
 def build_sheet(out: str | Path, lot_styles: list[str], phase: str, block_styles: list[str] | None = None,
-                region: list[float] | None = None, tie_ratio: float = 1.25) -> dict:
+                region: list[float] | None = None, tie_ratio: float = 1.25, expect: int | None = None) -> dict:
     """Lot labels of the chosen style(s) -> (lot, block, phase) rows. Block = nearest block label."""
     out = Path(out)
     labels = json.loads((out / "sitemap_labels.json").read_text())
@@ -191,7 +201,7 @@ def build_sheet(out: str | Path, lot_styles: list[str], phase: str, block_styles
     block_styles = [x for s_ in (block_styles or []) for x in s_.split(",") if x] or None
     inreg = _region_test(region)
     lots = [dict(l, text=LOT_TXT.match(l["text"]).group(1)) if l["kind"] == "lot_text" else l
-            for l in labels if l["style_id"] in lot_styles and inreg(l)]
+            for l in labels if l["style_id"] in lot_styles and inreg(l) and l["kind"] != "range_text"]
     ranges = [l for l in labels if l["kind"] == "range_text" and inreg(l)]
     lots, dropped_endpoints = _drop_range_endpoints(lots, ranges)
     lots += ranges
@@ -250,6 +260,12 @@ def build_sheet(out: str | Path, lot_styles: list[str], phase: str, block_styles
         "ranges_expanded": sum(1 for r in rows if r["from_range"]),
         "range_endpoint_labels_dropped": dropped_endpoints,
     }
+    if expect is not None:
+        report["expected_lots"] = expect
+        if len(seen) != expect:  # e.g. lot numbers drawn as outlines: only some are text
+            report["warning"] = (f"read {len(seen)} lots but expected {expect}: some lot numbers are probably not text "
+                                 "(drawn as shapes) or sit outside --region. Read the missing ones from the plan "
+                                 "(sitemap-crop) and add them to the CSV, noting it in sitemap_sheet.json")
     (out / "sitemap_sheet.json").write_text(json.dumps(report, indent=1))
     report["check_png"] = _check_png(out, lots, blocks, rows, ties, region)
     return report
@@ -371,6 +387,6 @@ def crop(out: str | Path, region: list[float], dpi: int = 300) -> str:
         Image.open(src).crop(tuple(int(v) for v in region[:4])).save(name)  # raster: region is in pixels
         return str(name)
     page = pymupdf.open(src)[meta["page"]]
-    clip = pymupdf.Rect(*region[:4]) * ~page.rotation_matrix  # displayed -> unrotated page space
+    clip = pymupdf.Rect(*region[:4])  # get_pixmap's clip is in displayed (rotated) page space, like the region
     page.get_pixmap(dpi=dpi, clip=clip).save(name)
     return str(name)
